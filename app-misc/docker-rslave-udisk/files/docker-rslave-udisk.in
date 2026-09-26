@@ -1,0 +1,72 @@
+#!/sbin/openrc-run
+
+description="Make /run/media/<user> a shared mount for Docker"
+
+# @MEDIA_USER@ 由 ebuild 在 src_install 阶段 sed 替换为实际用户名
+MOUNT_PATH="/run/media/@MEDIA_USER@"
+
+depend() {
+    need localmount
+    after bootmisc
+    after elogind udisks
+    before docker
+}
+
+start() {
+    ebegin "Preparing ${MOUNT_PATH} as a shared mount for Docker"
+
+    if [ ! -d "${MOUNT_PATH}" ]; then
+        eerror "${MOUNT_PATH} does not exist."
+        eerror "Mount a device as ${MEDIA_USER} once first (via udisks2 / yazi)."
+        eend 1
+        return 1
+    fi
+
+    if mountpoint -q "${MOUNT_PATH}"; then
+        einfo "${MOUNT_PATH} is already a mount point; skipping bind"
+    else
+        einfo "Bind-mounting ${MOUNT_PATH} onto itself (--rbind)"
+        if ! mount --rbind "${MOUNT_PATH}" "${MOUNT_PATH}"; then
+            eerror "mount --rbind ${MOUNT_PATH} failed"
+            eend 1
+            return 0    # 软失败：改成 return 1 可阻止 Docker 启动
+        fi
+    fi
+
+    einfo "Marking ${MOUNT_PATH} as recursive shared"
+    if ! mount --make-rshared "${MOUNT_PATH}"; then
+        eerror "mount --make-rshared ${MOUNT_PATH} failed"
+        eend 1
+        return 0
+    fi
+
+    local prop
+    prop="$(findmnt -no PROPAGATION --target "${MOUNT_PATH}" 2>/dev/null || true)"
+    case "${prop}" in
+        *shared*)
+            einfo "${MOUNT_PATH} propagation is now: ${prop}"
+            ;;
+        *)
+            eerror "Verification failed: ${MOUNT_PATH} propagation is '${prop}', expected a 'shared' variant"
+            eend 1
+            return 0
+            ;;
+    esac
+
+    eend 0
+}
+
+stop() {
+    if ! mountpoint -q "${MOUNT_PATH}"; then
+        einfo "${MOUNT_PATH} is not a mount point; nothing to restore"
+        return 0
+    fi
+    ebegin "Restoring ${MOUNT_PATH} propagation to rprivate"
+    if ! mount --make-rprivate "${MOUNT_PATH}"; then
+        eerror "mount --make-rprivate ${MOUNT_PATH} failed"
+        eend 1
+        return 0
+    fi
+    einfo "Mount point kept; propagation is now rprivate"
+    eend 0
+}

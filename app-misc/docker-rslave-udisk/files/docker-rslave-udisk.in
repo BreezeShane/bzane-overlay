@@ -2,8 +2,17 @@
 
 description="Make /run/media/<user> a shared mount for Docker"
 
-# @MEDIA_USER@ 由 ebuild 在 src_install 阶段 sed 替换为实际用户名
 MOUNT_PATH="/run/media/@MEDIA_USER@"
+LOG_FILE="/var/log/docker-media-shared.log"
+
+log_msg() {
+    local level="$1"
+    shift
+    local msg="$*"
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    printf '%s [%s] %s\n' "${ts}" "${level}" "${msg}" >> "${LOG_FILE}" 2>/dev/null
+}
 
 depend() {
     need localmount
@@ -13,60 +22,108 @@ depend() {
 }
 
 start() {
+    log_msg INFO "========== start() invoked =========="
+
+    MEDIA_USER="$(basename "${MOUNT_PATH}")"
+    log_msg INFO "MEDIA_USER=${MEDIA_USER} MOUNT_PATH=${MOUNT_PATH}"
+
     ebegin "Preparing ${MOUNT_PATH} as a shared mount for Docker"
 
     if [ ! -d "${MOUNT_PATH}" ]; then
-        eerror "${MOUNT_PATH} does not exist."
-        eerror "Mount a device as ${MEDIA_USER} once first (via udisks2 / yazi)."
+        log_msg INFO "${MOUNT_PATH} does not exist; creating it (root:root 0755)"
+        if ! mkdir -p "${MOUNT_PATH}"; then
+            log_msg ERROR "mkdir -p ${MOUNT_PATH} failed (rc=$?)"
+            eerror "Failed to create ${MOUNT_PATH}"
+            eend 1
+            return 1
+        fi
+        chmod 0755 "${MOUNT_PATH}"
+        chown root:root "${MOUNT_PATH}"
+        log_msg INFO "created: $(ls -ld "${MOUNT_PATH}" 2>&1)"
+    else
+        log_msg INFO "already exists: $(ls -ld "${MOUNT_PATH}" 2>&1)"
+    fi
+
+    local run_prop media_prop
+    run_prop="$(findmnt -no PROPAGATION --target /run 2>/dev/null || echo '<findmnt failed>')"
+    media_prop="$(findmnt -no PROPAGATION --target /run/media 2>/dev/null || echo '<findmnt failed>')"
+    log_msg INFO "/run propagation=${run_prop} ; /run/media propagation=${media_prop}"
+
+    if mountpoint -q "${MOUNT_PATH}"; then
+        log_msg INFO "${MOUNT_PATH} is already a mount point; skipping bind"
+        einfo "${MOUNT_PATH} is already a mount point; skipping bind"
+    else
+        log_msg INFO "Bind-mounting ${MOUNT_PATH} onto itself (--rbind)"
+        einfo "Bind-mounting ${MOUNT_PATH} onto itself (--rbind)"
+        local rbind_out rbind_rc
+        rbind_out="$(mount --rbind "${MOUNT_PATH}" "${MOUNT_PATH}" 2>&1)"
+        rbind_rc=$?
+        log_msg INFO "mount --rbind rc=${rbind_rc} output='${rbind_out}'"
+        if [ ${rbind_rc} -ne 0 ]; then
+            log_msg ERROR "mount --rbind ${MOUNT_PATH} failed (rc=${rbind_rc})"
+            eerror "mount --rbind ${MOUNT_PATH} failed"
+            eend 1
+            return 1
+        fi
+    fi
+
+    log_msg INFO "Marking ${MOUNT_PATH} as recursive shared"
+    einfo "Marking ${MOUNT_PATH} as recursive shared"
+    local rshared_out rshared_rc
+    rshared_out="$(mount --make-rshared "${MOUNT_PATH}" 2>&1)"
+    rshared_rc=$?
+    log_msg INFO "mount --make-rshared rc=${rshared_rc} output='${rshared_out}'"
+    if [ ${rshared_rc} -ne 0 ]; then
+        log_msg ERROR "mount --make-rshared ${MOUNT_PATH} failed (rc=${rshared_rc})"
+        eerror "mount --make-rshared ${MOUNT_PATH} failed"
         eend 1
         return 1
     fi
 
-    if mountpoint -q "${MOUNT_PATH}"; then
-        einfo "${MOUNT_PATH} is already a mount point; skipping bind"
-    else
-        einfo "Bind-mounting ${MOUNT_PATH} onto itself (--rbind)"
-        if ! mount --rbind "${MOUNT_PATH}" "${MOUNT_PATH}"; then
-            eerror "mount --rbind ${MOUNT_PATH} failed"
-            eend 1
-            return 0    # 软失败：改成 return 1 可阻止 Docker 启动
-        fi
-    fi
-
-    einfo "Marking ${MOUNT_PATH} as recursive shared"
-    if ! mount --make-rshared "${MOUNT_PATH}"; then
-        eerror "mount --make-rshared ${MOUNT_PATH} failed"
-        eend 1
-        return 0
-    fi
-
     local prop
     prop="$(findmnt -no PROPAGATION --target "${MOUNT_PATH}" 2>/dev/null || true)"
+    log_msg INFO "verify: ${MOUNT_PATH} propagation='${prop}'"
     case "${prop}" in
         *shared*)
             einfo "${MOUNT_PATH} propagation is now: ${prop}"
             ;;
         *)
+            log_msg ERROR "Verification failed: ${MOUNT_PATH} propagation='${prop}', expected a 'shared' variant"
             eerror "Verification failed: ${MOUNT_PATH} propagation is '${prop}', expected a 'shared' variant"
             eend 1
-            return 0
+            return 1
             ;;
     esac
+
+    log_msg INFO "final: $(findmnt -no TARGET,SOURCE,FSTYPE,PROPAGATION --target "${MOUNT_PATH}" 2>/dev/null | tr '\n' '|')"
+    log_msg INFO "========== start() finished OK =========="
 
     eend 0
 }
 
 stop() {
+    log_msg INFO "========== stop() invoked =========="
+
     if ! mountpoint -q "${MOUNT_PATH}"; then
+        log_msg INFO "${MOUNT_PATH} is not a mount point; nothing to restore"
         einfo "${MOUNT_PATH} is not a mount point; nothing to restore"
         return 0
     fi
+
     ebegin "Restoring ${MOUNT_PATH} propagation to rprivate"
-    if ! mount --make-rprivate "${MOUNT_PATH}"; then
+    local out rc
+    out="$(mount --make-rprivate "${MOUNT_PATH}" 2>&1)"
+    rc=$?
+    log_msg INFO "mount --make-rprivate rc=${rc} output='${out}'"
+    if [ ${rc} -ne 0 ]; then
+        log_msg ERROR "mount --make-rprivate ${MOUNT_PATH} failed (rc=${rc})"
         eerror "mount --make-rprivate ${MOUNT_PATH} failed"
         eend 1
         return 0
     fi
+
     einfo "Mount point kept; propagation is now rprivate"
+    log_msg INFO "Mount point kept; propagation is now rprivate"
+    log_msg INFO "========== stop() finished =========="
     eend 0
 }

@@ -1,0 +1,7 @@
+# Generated ebuild metadata caches
+/metadata/md5-cache/
+/metadata/cache/
+
+# Local source downloads and binary packages
+/distfiles/
+/packages/
